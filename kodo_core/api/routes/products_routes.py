@@ -429,6 +429,87 @@ def handle_products_request(method: str, path: str, query: Dict[str, Any], data:
             logger.exception(f"[SHOPIFY EXPORT ERROR] {e}")
             return 500, {"success": False, "error": f"Erreur lors de l'exportation Shopify : {e}"}
 
+    # 1c. Enregistrement sur disque d'un CSV Shopify sélectif (dernier arrivage, sélection manuelle, inventaire)
+    # Nécessaire sur WebView macOS où `<a download>` peut être bloqué ou silencieux.
+    elif method == "POST" and path == "/api/products/export/shopify-custom":
+        if not isinstance(data, dict):
+            return 400, {"success": False, "error": "Corps JSON invalide."}
+        content = data.get("content")
+        if not isinstance(content, str) or not content.strip():
+            return 400, {"success": False, "error": "Contenu CSV vide ou manquant."}
+        csv_bytes = content.encode("utf-8")
+        if len(csv_bytes) > 20 * 1024 * 1024:
+            return 413, {"success": False, "error": "Fichier CSV trop volumineux (> 20 Mo)."}
+        try:
+            import datetime
+            import re
+            import subprocess
+            import sys
+            import export_manager
+
+            raw_name = str(data.get("filename") or "").strip()
+            base_name = os.path.basename(raw_name.replace("\\", "/"))
+            clean_name = re.sub(r"[^A-Za-z0-9._-]", "_", base_name).lstrip(".")
+            if not clean_name:
+                ts_str = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+                clean_name = f"Shopify_Selection_Kodo_POS_{ts_str}.csv"
+            if not clean_name.lower().endswith(".csv"):
+                clean_name += ".csv"
+
+            saved_path = None
+            downloads_dir = os.path.expanduser("~/Downloads")
+            if os.path.exists(downloads_dir) and os.access(downloads_dir, os.W_OK):
+                target_file = os.path.join(downloads_dir, clean_name)
+                try:
+                    with open(target_file, "wb") as f:
+                        f.write(csv_bytes)
+                    saved_path = target_file
+                except Exception as ex_d:
+                    logger.warning(f"[SHOPIFY CUSTOM EXPORT] Échec écriture Downloads: {ex_d}")
+
+            if not saved_path:
+                export_dir = export_manager.get_export_dir()
+                os.makedirs(export_dir, exist_ok=True)
+                target_file = os.path.join(export_dir, clean_name)
+                with open(target_file, "wb") as f:
+                    f.write(csv_bytes)
+                saved_path = target_file
+
+            should_reveal = (
+                data.get("reveal") is True
+                and not os.environ.get("PYTEST_CURRENT_TEST")
+                and "unittest" not in sys.modules
+            )
+            if should_reveal and saved_path and os.path.exists(saved_path):
+                try:
+                    if sys.platform == "darwin":
+                        subprocess.Popen(
+                            ["open", "-R", saved_path],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            start_new_session=True,
+                        )
+                    elif sys.platform == "win32":
+                        subprocess.Popen(
+                            ["explorer", "/select,", saved_path],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            start_new_session=True,
+                        )
+                except Exception as ex_rev:
+                    logger.warning(f"[SHOPIFY CUSTOM EXPORT] Impossible de révéler dans le Finder: {ex_rev}")
+
+            return 200, {
+                "success": True,
+                "filename": clean_name,
+                "filePath": saved_path,
+                "savedToDownloads": bool(saved_path and "Downloads" in saved_path),
+                "totalBytes": len(csv_bytes),
+            }
+        except Exception as e:
+            logger.exception(f"[SHOPIFY CUSTOM EXPORT ERROR] {e}")
+            return 500, {"success": False, "error": f"Erreur lors de l'enregistrement du CSV : {e}"}
+
     # 2. Ajout / Édition Produit
     elif method in ("POST", "PUT") and path == "/api/products":
         # Un refus métier (code-barres déjà pris, quantité négative, nom manquant) est un refus, pas une panne :

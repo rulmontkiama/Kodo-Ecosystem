@@ -886,6 +886,7 @@ def handle_system_request(method: str, path: str, query: Dict[str, Any], data: D
         reglages = lire_reglages_shopify()
         domaine = normaliser_domaine_boutique(reglages["store_url"])
         etat = lire_etat_sync()
+        file_attente = compter_file_attente()
         return 200, {
             "success": True,
             "domain": domaine,
@@ -908,11 +909,49 @@ def handle_system_request(method: str, path: str, query: Dict[str, Any], data: D
             # Pourquoi le dépôt utilisé peut ne pas être le bon. Vide quand il n'y a rien à dire.
             "depotAvertissement": etat["avertissement_depot"],
             # File d'attente locale : mouvements de stock pas encore partis vers Shopify.
-            "pendingCount": compter_file_attente()["pending"],
-            "indeterminateCount": compter_file_attente()["indeterminate"],
+            "pendingCount": file_attente["pending"],
+            "indeterminateCount": file_attente["indeterminate"],
             # Dont : quantités saisies à la main dans Kōdo que le site n'a pas encore rattrapées.
             "alignmentsPending": _compter_alignements_en_attente(),
             "refresh": etat_rafraichissement(),
+        }
+
+    # 14 bis-b. Détail et acquittement des ventes Shopify au statut indéterminé
+    elif method == "GET" and path == "/api/shopify/indeterminate":
+        from kodo_core.sync.shopify import lister_lignes_indeterminees
+        lignes = lister_lignes_indeterminees()
+        return 200, {"success": True, "count": len(lignes), "lines": lignes}
+
+    elif method == "POST" and path == "/api/shopify/indeterminate/acknowledge":
+        if is_non_admin_session(headers):
+            return 403, {"success": False, "error": "Accès réservé au profil Gérant."}
+        if data.get("confirmer") is not True:
+            texte = "Acquittement refusé : vérifiez d'abord le stock sur Shopify puis confirmez ({'confirmer': true})."
+            return 400, {"success": False, "error": texte, "message": texte}
+        ids = data.get("ids")
+        if ids is not None and not (
+            isinstance(ids, list)
+            and all(isinstance(i, int) and not isinstance(i, bool) for i in ids)
+        ):
+            texte = "ids doit être une liste d'identifiants de lignes de vente (entiers)."
+            return 400, {"success": False, "error": texte, "message": texte}
+        try:
+            from kodo_core.sync.shopify import acquitter_lignes_indeterminees
+            res = acquitter_lignes_indeterminees(ids)
+        except Exception as e:
+            texte = f"Erreur lors de l'acquittement des lignes Shopify : {e}"
+            return 500, {"success": False, "error": texte, "message": texte}
+        n = res["acquittees"]
+        msg = (
+            f"{n} ligne(s) marquée(s) comme vérifiée(s)."
+            if n
+            else "Aucune ligne au statut indéterminé à acquitter."
+        )
+        return 200, {
+            "success": True,
+            "acknowledged": n,
+            "remaining": res["restantes"],
+            "message": msg,
         }
 
     # 14 ter. Rafraîchissement manuel (asynchrone) : l'avancement se lit via /api/shopify/status

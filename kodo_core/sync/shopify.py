@@ -600,15 +600,20 @@ class ShopifySync:
     PAGE_SIZE = 250
     MAX_PAGES = 200  # garde-fou : 50 000 produits
 
-    # `sku` et `barcode` sont demandés pour VÉRIFIER la réponse : la recherche Shopify n'est pas
-    # une égalité stricte et peut renvoyer une variante voisine (une autre taille du même produit).
+    # `sku`, `barcode` et `product { status }` sont demandés pour VÉRIFIER la réponse : la recherche
+    # Shopify n'est pas une égalité stricte (peut renvoyer une variante voisine), et une boutique qui
+    # archive d'anciennes fiches avant un nouvel import peut avoir deux fiches au même SKU (`ACTIVE`
+    # et `ARCHIVED` / `DRAFT`) — la fiche active doit toujours primer.
     REQUETE_VARIANTE = """
     query($query: String!) {
-      productVariants(first: 10, query: $query) {
+      productVariants(first: 25, query: $query) {
         edges {
           node {
             sku
             barcode
+            product {
+              status
+            }
             inventoryItem {
               id
             }
@@ -617,6 +622,19 @@ class ShopifySync:
       }
     }
     """
+
+    @staticmethod
+    def _priorite_statut_produit(statut) -> int:
+        """
+        Ordre de préférence quand plusieurs fiches Shopify portent le même SKU :
+        0 = active (ou statut non précisé), 1 = draft (brouillon), 2 = archived (archivée).
+        """
+        s = str(statut or "").strip().casefold()
+        if s in ("", "active"):
+            return 0
+        if s == "draft":
+            return 1
+        return 2
 
     def __init__(self, store_url: str = "", access_token: str = "", api_version: str = None,
                  client_id: str = "", client_secret: str = ""):
@@ -1278,10 +1296,12 @@ class ShopifySync:
         250e produit, une variante parfaitement existante était déclarée « introuvable sur
         Shopify » et la vente n'était jamais reportée. Il relançait en plus ce balayage pour
         CHAQUE ligne de ticket ; ici il n'a lieu qu'une fois par passe et sert toutes les lignes.
+        Une fiche `active` prime toujours sur une fiche `draft` ou `archived` portant le même SKU.
         """
         since_id = 0
+        priorites: dict = {}
         for _ in range(self.MAX_PAGES):
-            endpoint = f"products.json?limit={self.PAGE_SIZE}&fields=id,variants"
+            endpoint = f"products.json?limit={self.PAGE_SIZE}&fields=id,status,variants"
             if since_id:
                 endpoint += f"&since_id={since_id}"
             data = self.make_request(endpoint)
@@ -1289,13 +1309,17 @@ class ShopifySync:
                 return False
             page = data["products"]
             for p in page:
+                prio = self._priorite_statut_produit(p.get("status"))
                 for v in p.get("variants", []):
                     iid = v.get("inventory_item_id")
                     if not iid:
                         continue
                     for cle in (v.get("sku"), v.get("barcode")):
                         if cle:
-                            self._cache_inventaire.setdefault(str(cle), iid)
+                            cle_str = str(cle)
+                            if cle_str not in self._cache_inventaire or prio < priorites.get(cle_str, -1):
+                                self._cache_inventaire[cle_str] = iid
+                                priorites[cle_str] = prio
             last_id = page[-1].get("id") if page else None
             if len(page) < self.PAGE_SIZE or not last_id or last_id == since_id:
                 break
@@ -1342,15 +1366,24 @@ class ShopifySync:
                     item_id = int(str(gid).split("/")[-1])
                 except (TypeError, ValueError):
                     continue
+                prod = node.get("product")
+                prio = self._priorite_statut_produit(prod.get("status") if isinstance(prod, dict) else "")
                 if "sku" not in node and "barcode" not in node:
                     # Réponse sans les champs de contrôle : rien à vérifier, on la prend telle quelle.
-                    par_sku = par_sku or item_id
+                    if par_sku is None or prio < par_sku[0]:
+                        par_sku = (prio, item_id)
                     continue
                 if str(node.get("sku") or "").strip() == str(sku):
-                    par_sku = par_sku or item_id
+                    if par_sku is None or prio < par_sku[0]:
+                        par_sku = (prio, item_id)
                 elif str(node.get("barcode") or "").strip() == str(sku):
-                    par_code_barres = par_code_barres or item_id
-            item_id = par_sku or par_code_barres
+                    if par_code_barres is None or prio < par_code_barres[0]:
+                        par_code_barres = (prio, item_id)
+            if par_sku and par_code_barres:
+                retenu = par_code_barres if par_code_barres[0] < par_sku[0] else par_sku
+            else:
+                retenu = par_sku or par_code_barres
+            item_id = retenu[1] if retenu else None
             if item_id:
                 self._cache_inventaire[sku] = item_id
                 return item_id, False
@@ -2035,16 +2068,16 @@ class ShopifySync:
         `{clé: {inventory_item_id, ...}}`.
 
         Contrairement au cache de résolution (`_charger_cache_rest`, qui garde la PREMIÈRE variante
-        rencontrée), celui-ci garde TOUTES celles qui portent la même clé : deux variantes au même
-        SKU rendent une vente ambiguë, et c'est précisément ce que la comparaison doit montrer.
-        Retourne aussi la liste à plat des variantes (titre, déclinaison, SKU, ids), qui sert à
-        suggérer à quoi correspond un article que Kōdo ne retrouve pas par son SKU.
+        rencontrée), celui-ci garde TOUTES celles qui portent la même clé au meilleur niveau de
+        statut (`active` avant `draft`, `draft` avant `archived`) : une ancienne fiche archivée ou
+        en brouillon ne rend plus ambiguë la fiche active en vente, tandis que deux fiches actives
+        au même SKU restent signalées comme ambiguës.
         Lève `RuntimeError` si le balayage échoue : un catalogue tronqué ne se compare pas.
         """
-        par_sku, par_code, a_plat = {}, {}, []
+        brut_sku, brut_code, a_plat = {}, {}, []
         since_id = 0
         for _ in range(self.MAX_PAGES):
-            endpoint = f"products.json?limit={self.PAGE_SIZE}&fields=id,title,variants"
+            endpoint = f"products.json?limit={self.PAGE_SIZE}&fields=id,title,status,variants"
             if since_id:
                 endpoint += f"&since_id={since_id}"
             data = self.make_request(endpoint)
@@ -2054,19 +2087,21 @@ class ShopifySync:
                                    + " : rien n'a été comparé.")
             page = data["products"]
             for produit in page:
+                prio = self._priorite_statut_produit(produit.get("status"))
                 for v in produit.get("variants", []):
                     iid = v.get("inventory_item_id")
                     if not iid:
                         continue
-                    for index, cle in ((par_sku, v.get("sku")), (par_code, v.get("barcode"))):
+                    for index, cle in ((brut_sku, v.get("sku")), (brut_code, v.get("barcode"))):
                         cle = str(cle or "").strip()
                         if cle:
-                            index.setdefault(cle, set()).add(int(iid))
+                            index.setdefault(cle, []).append((prio, int(iid)))
                     declinaison = self._taille_variante(v)
                     a_plat.append({
                         "variantId": v.get("id"), "item": int(iid), "titre": produit.get("title") or "",
                         "taille": declinaison, "sku": str(v.get("sku") or "").strip(),
                         "barcode": str(v.get("barcode") or "").strip(),
+                        "_prio": prio,
                         "_titre": self._normaliser_libelle(produit.get("title")),
                         "_taille": self._normaliser_libelle(declinaison),
                     })
@@ -2074,7 +2109,15 @@ class ShopifySync:
             if len(page) < self.PAGE_SIZE or not last_id or last_id == since_id:
                 break
             since_id = last_id
-        return par_sku, par_code, a_plat
+
+        def _retenir_meilleur_statut(brut: dict) -> dict:
+            resultat = {}
+            for cle, paires in brut.items():
+                meilleur = min(p for p, _ in paires)
+                resultat[cle] = {iid for p, iid in paires if p == meilleur}
+            return resultat
+
+        return _retenir_meilleur_statut(brut_sku), _retenir_meilleur_statut(brut_code), a_plat
 
     @staticmethod
     def _normaliser_libelle(valeur) -> str:
@@ -2106,6 +2149,9 @@ class ShopifySync:
             titre = self._normaliser_libelle(nom)
             candidates = [v for v in a_plat if v["_titre"] == titre and meme_taille(v)]
             via = "même nom et même taille"
+        if len(candidates) > 1:
+            meilleur = min(v.get("_prio", 0) for v in candidates)
+            candidates = [v for v in candidates if v.get("_prio", 0) == meilleur]
         if len(candidates) != 1:
             return None
         v = candidates[0]
@@ -3994,6 +4040,17 @@ def compter_file_attente() -> dict:
                       (FILE_PENDING, FILE_INDETERMINE))
             for statut, n in c.fetchall():
                 resultat["pending" if statut == FILE_PENDING else "indeterminate"] = int(n)
+            try:
+                c.execute("""
+                    SELECT COUNT(*) FROM (
+                        SELECT id_vente_detail FROM sync_queue WHERE statut = ?
+                        UNION
+                        SELECT id_vente_detail FROM Shopify_Sync_Lignes WHERE statut = ?
+                    )
+                """, (FILE_INDETERMINE, STATUT_INDETERMINE))
+                resultat["indeterminate"] = int(c.fetchone()[0] or 0)
+            except Exception:
+                pass
             # Une quantité saisie à la main que le site n'a pas encore rattrapée est, pour la
             # commerçante, un mouvement en attente comme un autre.
             resultat["pending"] += shopify_alignement.compter_a_aligner(c)
@@ -4002,6 +4059,184 @@ def compter_file_attente() -> dict:
     except Exception:
         pass  # table absente (base ancienne) ou illisible : rien à signaler
     return resultat
+
+
+def lister_lignes_indeterminees() -> list:
+    """
+    Détail lisible des mouvements Shopify au statut `INDETERMINE` (lecture seule).
+
+    Permet à l'écran Paramètres › Shopify d'afficher exactement quels tickets, articles et tailles
+    ont subi une coupure entre l'envoi et la réponse, ainsi que le stock actuel en caisse à vérifier
+    sur la boutique en ligne avant d'acquitter l'alerte.
+    """
+    try:
+        conn = get_connection()
+        try:
+            c = conn.cursor()
+            tables = {
+                r[0]
+                for r in c.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' "
+                    "AND name IN ('Shopify_Sync_Lignes', 'sync_queue')"
+                ).fetchall()
+            }
+            if not tables:
+                return []
+            branches = []
+            params = []
+            has_lignes = "Shopify_Sync_Lignes" in tables
+            has_queue = "sync_queue" in tables
+            if has_lignes:
+                branches.append("SELECT id_vente_detail FROM Shopify_Sync_Lignes WHERE statut = ?")
+                params.append(STATUT_INDETERMINE)
+            if has_queue:
+                branches.append("SELECT id_vente_detail FROM sync_queue WHERE statut = ?")
+                params.append(FILE_INDETERMINE)
+            union_sql = " UNION ".join(branches)
+            join_lignes = (
+                "LEFT JOIN Shopify_Sync_Lignes l ON l.id_vente_detail = u.id_vente_detail"
+                if has_lignes
+                else "LEFT JOIN (SELECT NULL AS id_vente_detail, NULL AS id_ticket, NULL AS date_heure, "
+                     "NULL AS code_barre, NULL AS quantite_poussee) l ON 1=0"
+            )
+            join_queue = (
+                "LEFT JOIN sync_queue q ON q.id_vente_detail = u.id_vente_detail"
+                if has_queue
+                else "LEFT JOIN (SELECT NULL AS id_vente_detail, NULL AS id_ticket, NULL AS date_maj, "
+                     "NULL AS code_barre, NULL AS delta, NULL AS derniere_erreur) q ON 1=0"
+            )
+            c.execute(f"""
+                WITH indet AS ({union_sql})
+                SELECT
+                    u.id_vente_detail,
+                    COALESCE(l.id_ticket, q.id_ticket, vd.id_ticket),
+                    t.numero_ticket,
+                    COALESCE(l.date_heure, q.date_maj, t.date_heure),
+                    p.nom,
+                    s.taille,
+                    COALESCE(l.code_barre, q.code_barre, p.code_barre),
+                    COALESCE(l.quantite_poussee, q.delta, -vd.quantite, 0),
+                    s.quantite_actuelle,
+                    COALESCE(q.derniere_erreur, 'aucune réponse de Shopify')
+                FROM indet u
+                {join_lignes}
+                {join_queue}
+                LEFT JOIN Ventes_Details vd ON vd.id = u.id_vente_detail
+                LEFT JOIN Tickets t ON t.id = COALESCE(l.id_ticket, q.id_ticket, vd.id_ticket)
+                LEFT JOIN Stocks s ON s.id = vd.id_stock
+                LEFT JOIN Produits p ON p.id = s.id_produit
+                ORDER BY COALESCE(l.date_heure, q.date_maj, t.date_heure) DESC, u.id_vente_detail DESC
+            """, tuple(params))
+            sortie = []
+            for vd_id, t_id, num, dt, nom, taille, sku, delta, qte_caisse, err in c.fetchall():
+                sortie.append({
+                    "idVenteDetail": int(vd_id),
+                    "ticketId": int(t_id) if t_id is not None else None,
+                    "numeroTicket": str(num or (f"#{t_id}" if t_id else "")),
+                    "dateHeure": str(dt or ""),
+                    "produit": str(nom or "Article"),
+                    "taille": str(taille or ""),
+                    "sku": str(sku or ""),
+                    "delta": int(delta or 0),
+                    "stockCaisse": int(qte_caisse) if qte_caisse is not None else None,
+                    "erreur": str(err or "aucune réponse de Shopify"),
+                })
+            return sortie
+        finally:
+            conn.close()
+    except Exception as e:
+        logger.error(f"Lecture des lignes Shopify indéterminées impossible : {e}")
+        return []
+
+
+def acquitter_lignes_indeterminees(ids_vente_detail=None) -> dict:
+    """
+    Marque comme vérifiées les lignes Shopify au statut `INDETERMINE` (toutes, ou celles de
+    `ids_vente_detail`). Ne touche à aucune table fiscale scellée (montants, lignes de vente, hash) :
+    seul le suivi technique de synchronisation (`Shopify_Sync_Lignes`, `sync_queue`, `synced_shopify`)
+    est mis à jour, sous `_VERROU_PASSE`.
+    """
+    filtrees = None if ids_vente_detail is None else sorted({int(i) for i in ids_vente_detail})
+    if filtrees is not None and not filtrees:
+        return {"acquittees": 0, "restantes": compter_file_attente()["indeterminate"]}
+
+    with _VERROU_PASSE:
+        conn = get_connection()
+        try:
+            c = _ouvrir_ecriture(conn)
+            _assurer_tables_sync(c)
+            if filtrees is None:
+                c.execute("""
+                    SELECT id_vente_detail FROM Shopify_Sync_Lignes WHERE statut = ?
+                    UNION
+                    SELECT id_vente_detail FROM sync_queue WHERE statut = ?
+                """, (STATUT_INDETERMINE, FILE_INDETERMINE))
+            else:
+                marques = ",".join("?" * len(filtrees))
+                c.execute(f"""
+                    SELECT id_vente_detail FROM Shopify_Sync_Lignes
+                    WHERE statut = ? AND id_vente_detail IN ({marques})
+                    UNION
+                    SELECT id_vente_detail FROM sync_queue
+                    WHERE statut = ? AND id_vente_detail IN ({marques})
+                """, (STATUT_INDETERMINE, *filtrees, FILE_INDETERMINE, *filtrees))
+            cibles = sorted({int(r[0]) for r in c.fetchall() if r[0] is not None})
+            if not cibles:
+                conn.rollback()
+                return {"acquittees": 0, "restantes": compter_file_attente()["indeterminate"]}
+
+            marques_cibles = ",".join("?" * len(cibles))
+            c.execute(f"""
+                SELECT DISTINCT id_ticket FROM (
+                    SELECT id_ticket FROM Shopify_Sync_Lignes WHERE id_vente_detail IN ({marques_cibles})
+                    UNION
+                    SELECT id_ticket FROM sync_queue WHERE id_vente_detail IN ({marques_cibles})
+                ) WHERE id_ticket IS NOT NULL
+            """, (*cibles, *cibles))
+            tickets_concernes = [int(r[0]) for r in c.fetchall()]
+
+            maintenant = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            c.execute(
+                f"UPDATE Shopify_Sync_Lignes SET statut = ? "
+                f"WHERE statut = ? AND id_vente_detail IN ({marques_cibles})",
+                (STATUT_POUSSE, STATUT_INDETERMINE, *cibles),
+            )
+            c.execute(
+                f"UPDATE sync_queue SET statut = ?, derniere_erreur = NULL, "
+                f"prochaine_tentative = NULL, date_maj = ? "
+                f"WHERE statut = ? AND id_vente_detail IN ({marques_cibles})",
+                (FILE_DONE, maintenant, FILE_INDETERMINE, *cibles),
+            )
+
+            for tid in tickets_concernes:
+                reste_non_pousse = c.execute("""
+                    SELECT 1 FROM Ventes_Details vd
+                    LEFT JOIN Shopify_Sync_Lignes j ON j.id_vente_detail = vd.id
+                    WHERE vd.id_ticket = ?
+                      AND (j.id_vente_detail IS NULL OR j.statut IN (?, ?))
+                    LIMIT 1
+                """, (tid, STATUT_INDETERMINE, STATUT_EN_VOL)).fetchone()
+                if reste_non_pousse is None:
+                    c.execute("UPDATE Tickets SET synced_shopify = 1 WHERE id = ? AND synced_shopify = 0", (tid,))
+
+            conn.commit()
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            raise
+        finally:
+            conn.close()
+
+    if not _tests_en_cours():
+        try:
+            from kodo_core.services import startup_check
+            startup_check.demarrer_en_arriere_plan(delai=0)
+        except Exception:
+            pass
+    reveiller_sync()
+    return {"acquittees": len(cibles), "restantes": compter_file_attente()["indeterminate"]}
 
 
 def prochaine_tentative_file():
