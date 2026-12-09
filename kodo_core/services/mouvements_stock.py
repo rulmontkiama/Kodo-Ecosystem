@@ -235,6 +235,149 @@ def enregistrer_mouvement(data: Dict[str, Any], conn=None) -> Dict[str, Any]:
             conn.close()
 
 
+def enregistrer_mouvements_lot(data: Dict[str, Any], conn=None) -> Dict[str, Any]:
+    """
+    Applique un lot de mouvements (ex. réassort multi-tailles d'un même article) dans UNE SEULE
+    transaction SQLite atomique : soit toutes les tailles sont enregistrées, soit aucune.
+    """
+    sens = str(data.get("sens") or "").strip().lower()
+    if sens not in SENS_VALIDES:
+        raise MouvementError("Sens du mouvement invalide (entrée, sortie ou recomptage).")
+    motif = str(data.get("motif") or "").strip()
+    definition = MOTIFS.get(motif)
+    if definition is None:
+        raise MouvementError("Choisissez un motif pour ce mouvement.")
+    if definition["sens"] != sens:
+        raise MouvementError("Ce motif ne correspond pas au sens du mouvement.")
+    note = str(data.get("note") or "").strip()
+    if definition["note"] and len(note) < 3:
+        raise MouvementError("Ce motif demande une précision (champ « Note »).")
+
+    lignes_brutes = data.get("lignes")
+    if not isinstance(lignes_brutes, list) or not lignes_brutes:
+        raise MouvementError("Aucune taille à enregistrer dans ce lot.")
+    if len(lignes_brutes) > 200:
+        raise MouvementError("Lot trop volumineux (maximum 200 lignes par opération).")
+
+    raw_pid = data.get("product_id")
+    if isinstance(raw_pid, str) and raw_pid.strip().isdigit():
+        raw_pid = int(raw_pid.strip())
+
+    utilisateur = str(data.get("utilisateur") or "").strip() or None
+    reference = str(data.get("reference") or "").strip() or None
+
+    lignes_validees = []
+    for entree in lignes_brutes:
+        if not isinstance(entree, dict):
+            raise MouvementError("Format de ligne invalide dans le lot.")
+        qte = _entier(entree.get("quantite"))
+        if qte < 0 or (sens != SENS_RECOMPTAGE and qte == 0):
+            raise MouvementError("La quantité doit être supérieure à zéro." if sens != SENS_RECOMPTAGE
+                                 else "Le stock compté ne peut pas être négatif.")
+        raw_sid = entree.get("stock_id")
+        if isinstance(raw_sid, str) and raw_sid.strip().isdigit():
+            raw_sid = int(raw_sid.strip())
+        pid_ligne = entree.get("product_id", raw_pid)
+        if isinstance(pid_ligne, str) and pid_ligne.strip().isdigit():
+            pid_ligne = int(pid_ligne.strip())
+        lignes_validees.append({
+            "product_id": pid_ligne,
+            "taille": entree.get("taille"),
+            "stock_id": raw_sid,
+            "quantite": qte,
+        })
+
+    doit_fermer = False
+    if conn is None:
+        conn = get_connection()
+        doit_fermer = True
+    try:
+        cursor = conn.cursor()
+        sids_vus = set()
+        resultats = []
+        produits_touches = set()
+
+        for item in lignes_validees:
+            sid, produit_id, nom, taille_ligne, avant = _resoudre_ligne_stock(
+                cursor, item["product_id"], item["taille"], item["stock_id"])
+            if sid in sids_vus:
+                raise MouvementError(
+                    f"La taille « {taille_ligne} » figure plusieurs fois dans ce lot.")
+            sids_vus.add(sid)
+            produits_touches.add(produit_id)
+            quantite = item["quantite"]
+
+            if sens == SENS_ENTREE:
+                apres = avant + quantite
+            elif sens == SENS_SORTIE:
+                if quantite > avant:
+                    raise MouvementError(
+                        f"Stock insuffisant sur la taille {taille_ligne} : {avant} en stock, "
+                        f"{quantite} demandé(s).", 409)
+                apres = avant - quantite
+            else:
+                apres = quantite
+
+            if sens == SENS_RECOMPTAGE:
+                cursor.execute(
+                    "UPDATE Stocks SET quantite_actuelle = ?, requires_stock_audit = 0 "
+                    "WHERE id = ? AND quantite_actuelle = ?", (apres, sid, avant))
+            else:
+                cursor.execute(
+                    "UPDATE Stocks SET quantite_actuelle = ? WHERE id = ? AND quantite_actuelle = ?",
+                    (apres, sid, avant))
+            if cursor.rowcount == 0:
+                raise MouvementError(
+                    f"Le stock de la taille {taille_ligne} vient de changer (vente simultanée). Réessayez.", 409)
+
+            stock_journal.noter(
+                cursor, sid, avant, apres, stock_journal.ORIGINE_MOUVEMENT,
+                produit_id=produit_id, produit=nom, taille=taille_ligne, detail=note,
+                motif=motif, utilisateur=utilisateur, reference=reference,
+                forcer=(sens == SENS_RECOMPTAGE))
+            if apres != avant:
+                shopify_alignement.marquer(cursor, sid, produit_id=produit_id, produit=nom, taille=taille_ligne)
+
+            resultats.append({
+                "stock_id": sid,
+                "produit": nom,
+                "taille": taille_ligne,
+                "avant": avant,
+                "apres": apres,
+                "delta": apres - avant,
+            })
+
+        if sens == SENS_RECOMPTAGE:
+            for pid_t in produits_touches:
+                cursor.execute(
+                    "UPDATE Produits SET requires_stock_audit = "
+                    "COALESCE((SELECT MAX(requires_stock_audit) FROM Stocks WHERE id_produit = ?), 0) WHERE id = ?",
+                    (pid_t, pid_t))
+
+        totaux_produits = {}
+        for pid_t in produits_touches:
+            cursor.execute("SELECT COALESCE(SUM(quantite_actuelle), 0) FROM Stocks WHERE id_produit = ?", (pid_t,))
+            totaux_produits[pid_t] = int(cursor.fetchone()[0] or 0)
+
+        conn.commit()
+        return {
+            "success": True,
+            "count": len(resultats),
+            "lignes": resultats,
+            "motif": motif,
+            "stock_total_produit": next(iter(totaux_produits.values())) if len(totaux_produits) == 1 else None,
+        }
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:  # noqa: BLE001
+            pass
+        raise
+    finally:
+        if doit_fermer:
+            conn.close()
+
+
 # ---------------------------------------------------------------------------------------------
 # Historique
 # ---------------------------------------------------------------------------------------------

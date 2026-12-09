@@ -1003,6 +1003,49 @@ def handle_system_request(method: str, path: str, query: Dict[str, Any], data: D
                    "(reprises automatiquement à la prochaine passe).")
         return 200, {"success": True, "message": message, **resultat}
 
+    # 14 sexies. Publication directe vers Shopify (création de fiches / ajout de tailles manquantes sans CSV)
+    elif method == "POST" and path == "/api/shopify/publish":
+        if data.get("confirmer") is not True:
+            texte = "Publication non lancée : confirmez l'envoi avec {\"confirmer\": true}."
+            return 400, {"success": False, "error": texte, "message": texte}
+        ids = data.get("productIds")
+        if ids is not None and not (
+            isinstance(ids, list)
+            and all(isinstance(i, int) and not isinstance(i, bool) for i in ids)
+        ):
+            texte = "productIds doit être une liste d'identifiants de produits (entiers)."
+            return 400, {"success": False, "error": texte, "message": texte}
+        statut_cible = str(data.get("status") or "draft").strip().lower()
+        if statut_cible not in ("draft", "active"):
+            statut_cible = "draft"
+        try:
+            from kodo_core.sync.shopify import publier_produits_boutique, PermissionShopifyManquante
+            bilan = publier_produits_boutique(product_ids=ids, statut=statut_cible)
+        except PermissionShopifyManquante as pe:
+            return 403, {"success": False, "scopeMissing": True, "error": str(pe), "message": str(pe)}
+        except ValueError as e:
+            return 400, {"success": False, "error": str(e), "message": str(e)}
+        except Exception as e:
+            return 502, {"success": False, "error": str(e), "message": str(e)}
+
+        crees = bilan["produitsCrees"]
+        completes = bilan["produitsCompletes"]
+        alignes = bilan["stocksAlignes"]
+        nb_echecs = len(bilan["echecs"])
+        morceaux = []
+        if crees:
+            morceaux.append(f"{crees} nouvelle(s) fiche(s) créée(s) sur Shopify")
+        if completes:
+            morceaux.append(f"{completes} fiche(s) complétée(s) avec leurs nouvelles tailles")
+        if alignes:
+            morceaux.append(f"{alignes} stock(s) mis à jour")
+        if not morceaux and bilan["dejaComplets"]:
+            morceaux.append(f"{bilan['dejaComplets']} article(s) déjà présent(s) sur Shopify")
+        if nb_echecs:
+            morceaux.append(f"{nb_echecs} en échec")
+        message = " · ".join(morceaux) if morceaux else "Aucun article manquant à envoyer sur Shopify."
+        return 200, {"success": True, "message": message, "bilan": bilan}
+
     # 15. Lancer l'importation du catalogue Shopify
     elif method == "POST" and path == "/api/shopify/import":
         # L'écran n'affiche que `message` : tout refus ou toute erreur le porte donc aussi, sinon la

@@ -189,6 +189,70 @@ class TestMouvementsStock(unittest.TestCase):
         self.assertEqual(len(h), 1)
         self.assertEqual(ms.lister_mouvements({"motif": "fiche_produit"})["total"], 1)  # l'ancienne trace est conservée
 
+    def test_lot_multi_tailles_atomique_et_rollback_complet_si_une_taille_echoue(self):
+        from unittest import mock
+
+        with mock.patch("kodo_core.sync.shopify.reveiller_sync") as reveil:
+            code, rep = handle_products_request(
+                "POST",
+                "/api/stock/mouvements/batch",
+                {},
+                {
+                    "product_id": self.pid,
+                    "sens": "entree",
+                    "motif": "reception_fournisseur",
+                    "reference": "BL-2026-99",
+                    "utilisateur": "Camille",
+                    "lignes": [
+                        {"taille": "S", "quantite": 2},
+                        {"taille": "M", "quantite": 5},
+                    ],
+                },
+            )
+        self.assertEqual(code, 200, rep)
+        self.assertEqual(rep["count"], 2)
+        self.assertEqual(self._qte("S"), 6)   # 4 + 2
+        self.assertEqual(self._qte("M"), 11)  # 6 + 5
+        self.assertEqual(rep["stock_total_produit"], 17)
+        reveil.assert_called_once()
+
+        # Si la 2e taille échoue (stock insuffisant), la 1re taille est annulée avec elle (tout-ou-rien)
+        code_err, rep_err = handle_products_request(
+            "POST",
+            "/api/stock/mouvements/batch",
+            {},
+            {
+                "product_id": self.pid,
+                "sens": "sortie",
+                "motif": "casse",
+                "lignes": [
+                    {"taille": "S", "quantite": 1},
+                    {"taille": "M", "quantite": 99},
+                ],
+            },
+        )
+        self.assertEqual(code_err, 409, rep_err)
+        self.assertEqual(self._qte("S"), 6, "aucune modification partielle ne doit survivre à un échec du lot")
+        self.assertEqual(self._qte("M"), 11)
+
+        # Taille en doublon dans le même lot : refusée avant toute écriture
+        code_dup, _ = handle_products_request(
+            "POST",
+            "/api/stock/mouvements/batch",
+            {},
+            {
+                "product_id": self.pid,
+                "sens": "entree",
+                "motif": "reception_fournisseur",
+                "lignes": [
+                    {"taille": "S", "quantite": 1},
+                    {"taille": "S", "quantite": 2},
+                ],
+            },
+        )
+        self.assertEqual(code_dup, 400)
+        self.assertEqual(self._qte("S"), 6)
+
 
 if __name__ == "__main__":
     unittest.main()

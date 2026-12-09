@@ -18,7 +18,7 @@ import io
 import re
 from decimal import Decimal, ROUND_HALF_UP
 from database_manager import get_connection, signer_ticket, signer_ledger
-from kodo_core.db import stock_journal, shopify_alignement
+from kodo_core.db import stock_journal, shopify_alignement, shopify_liens
 from kodo_core.sync.shopify_sku import prefixes_possibles, skus_produit
 
 logger = logging.getLogger("kodo_core.sync.shopify")
@@ -558,6 +558,10 @@ class ImportShopifyBloque(ValueError):
         super().__init__(message)
         self.raison = raison
         self.bilan = bilan or {}
+
+
+class PermissionShopifyManquante(PermissionError):
+    """L'application Shopify n'a pas encore la portée `write_products` requise pour créer des fiches."""
 
 
 def fixer_seuil_tickets(conn=None) -> int:
@@ -1716,6 +1720,18 @@ class ShopifySync:
                         if inv_item_id or echec_reseau:
                             code_barre = candidat
                             break
+                    if not inv_item_id and not echec_reseau:
+                        lie = shopify_liens.lire_item(c, stock_id, self.domaine())
+                        if lie:
+                            niv_lie, ok_lie = self._lire_niveaux([lie], location_id)
+                            if not ok_lie:
+                                echec_reseau = True
+                            elif niv_lie.get(lie) is not None:
+                                inv_item_id = lie
+                            else:
+                                c_purge = _ouvrir_ecriture(conn)
+                                shopify_liens.supprimer(c_purge, stock_id, self.domaine())
+                                conn.commit()
                     if echec_reseau:
                         logger.error(f"Recherche Shopify impossible pour SKU {code_barre} : ligne retentée plus tard.")
                         self._file_echec(conn, vd_id, "recherche Shopify impossible" + self._suffixe_echec())
@@ -1752,6 +1768,9 @@ class ShopifySync:
                     if applique:
                         c2.execute("UPDATE Shopify_Sync_Lignes SET statut = ? WHERE id_vente_detail = ?",
                                    (STATUT_POUSSE, vd_id))
+                        shopify_liens.enregistrer(
+                            c2, stock_id, self.domaine(), inv_item_id,
+                            produit_id=produit_id, sku_lie=code_barre)
                         conn.commit()
                         self._file_marquer(conn, vd_id, FILE_DONE)
                     elif self.dernier_echec == "reseau":
@@ -1947,11 +1966,17 @@ class ShopifySync:
         candidats = self._skus_candidats(c, produit_id, code_produit, stock_id)
         sku = candidats[0] if candidats else None
         inv_item_id, echec_reseau = None, False
+        resolu_par_lien = False
         for candidat in candidats:
             inv_item_id, echec_reseau = self._resoudre_inventory_item(candidat)
             if inv_item_id or echec_reseau:
                 sku = candidat
                 break
+        if not inv_item_id and not echec_reseau:
+            lie = shopify_liens.lire_item(c, stock_id, self.domaine())
+            if lie:
+                inv_item_id = lie
+                resolu_par_lien = True
         if echec_reseau:
             self._alignement_echec(conn, stock_id, "recherche Shopify impossible" + self._suffixe_echec())
             return "echec"
@@ -1968,10 +1993,30 @@ class ShopifySync:
                                    "lecture du stock en ligne impossible" + self._suffixe_echec())
             return "echec"
         if niveaux.get(inv_item_id) is None:
+            if resolu_par_lien:
+                try:
+                    c_purge = _ouvrir_ecriture(conn)
+                    shopify_liens.supprimer(c_purge, stock_id, self.domaine())
+                    conn.commit()
+                except Exception:
+                    pass
+                self._alignement_cloturer(
+                    conn, stock_id, version, shopify_alignement.STATUT_ABSENT,
+                    f"SKU {sku} introuvable sur Shopify : article non publié en ligne")
+                return "absent"
             self._alignement_cloturer(
                 conn, stock_id, version, shopify_alignement.STATUT_SANS_NIVEAU,
                 "stock non suivi ou variante absente de ce dépôt : rien à aligner")
             return "sans_niveau"
+        if not resolu_par_lien:
+            try:
+                c_lien = _ouvrir_ecriture(conn)
+                shopify_liens.enregistrer(
+                    c_lien, stock_id, self.domaine(), inv_item_id,
+                    produit_id=produit_id, sku_lie=sku)
+                conn.commit()
+            except Exception:
+                pass
         site = niveaux[inv_item_id]
 
         quantites = self._quantites_caisse(c, stock_id)
@@ -2098,6 +2143,7 @@ class ShopifySync:
                             index.setdefault(cle, []).append((prio, int(iid)))
                     declinaison = self._taille_variante(v)
                     a_plat.append({
+                        "productId": produit.get("id"),
                         "variantId": v.get("id"), "item": int(iid), "titre": produit.get("title") or "",
                         "taille": declinaison, "sku": str(v.get("sku") or "").strip(),
                         "barcode": str(v.get("barcode") or "").strip(),
@@ -2177,6 +2223,8 @@ class ShopifySync:
                                + (f" ({self.dernier_echec_detail})" if self.dernier_echec_detail else "")
                                + " : rien n'a été comparé.")
         par_sku, par_code, a_plat = self._scanner_variantes_en_ligne()
+        dom = self.domaine()
+        par_item_actif = {v["item"]: v for v in a_plat if v.get("_prio", 0) < 2}
 
         conn = get_connection()
         try:
@@ -2187,6 +2235,7 @@ class ShopifySync:
             c.execute("SELECT variant_id, id_produit FROM Shopify_Variantes")
             for variant_id, id_produit in c.fetchall():
                 memorisees.setdefault(id_produit, set()).add(variant_id)
+            liens_memorises = shopify_liens.lire_tous(c, dom)
             c.execute("""
                 SELECT s.id, p.id, p.nom, p.code_barre, s.taille, s.quantite_actuelle,
                        COALESCE((SELECT SUM(vd.quantite)
@@ -2200,7 +2249,7 @@ class ShopifySync:
             """, (_seuil_tickets_effectif(c),))
             lignes = c.fetchall()
 
-            rapport, a_lire = [], set()
+            rapport, a_lire, liens_a_sauver = [], set(), []
             for sid, pid, nom, code, taille, kodo, attente in lignes:
                 candidats = self._skus_candidats(c, pid, code, sid)
                 sku, items = (candidats[0] if candidats else None), set()
@@ -2217,12 +2266,40 @@ class ShopifySync:
                 if len(items) > 1:
                     ligne["etat"] = "ambigu"
                 elif items:
-                    ligne["_item"] = next(iter(items))
-                    a_lire.add(ligne["_item"])
+                    iid_trouve = next(iter(items))
+                    ligne["_item"] = iid_trouve
+                    a_lire.add(iid_trouve)
+                    meta_v = par_item_actif.get(iid_trouve)
+                    liens_a_sauver.append((
+                        sid, pid, iid_trouve,
+                        meta_v.get("productId") if meta_v else None,
+                        meta_v.get("variantId") if meta_v else None,
+                        sku,
+                    ))
                 else:
-                    ligne["suggestion"] = self._suggerer_variante(
-                        nom, taille, memorisees.get(pid, set()), a_plat)
+                    lien_existant = liens_memorises.get(sid)
+                    iid_lie = lien_existant["inventory_item_id"] if lien_existant else None
+                    if iid_lie and iid_lie in par_item_actif:
+                        ligne["_item"] = iid_lie
+                        a_lire.add(iid_lie)
+                    else:
+                        ligne["suggestion"] = self._suggerer_variante(
+                            nom, taille, memorisees.get(pid, set()), a_plat)
                 rapport.append(ligne)
+            if liens_a_sauver:
+                try:
+                    c_liens = _ouvrir_ecriture(conn)
+                    for sid_l, pid_l, iid_l, spid_l, vid_l, sku_l in liens_a_sauver:
+                        shopify_liens.enregistrer(
+                            c_liens, sid_l, dom, iid_l,
+                            produit_id=pid_l, shopify_product_id=spid_l,
+                            variant_id=vid_l, sku_lie=sku_l)
+                    conn.commit()
+                except Exception:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
         finally:
             conn.close()
 
@@ -2301,6 +2378,408 @@ class ShopifySync:
             finally:
                 conn.close()
         return {"comparaison": rapport["resume"], "bilan": bilan, "lignes": resultats}
+
+    # --- Publication directe vers Shopify (zéro fichier CSV, zéro doublon) ----------------------
+
+    @staticmethod
+    def _formater_prix_shopify(valeur) -> str:
+        try:
+            d = Decimal(str(valeur if valeur is not None else 0)).quantize(
+                Decimal("0.01"), rounding=ROUND_HALF_UP
+            )
+            return f"{max(d, Decimal('0.00')):.2f}"
+        except Exception:
+            return "0.00"
+
+    def _verifier_refus_ecriture_produits(self) -> None:
+        code = getattr(self, "_dernier_code_http", None)
+        detail = str(getattr(self, "dernier_echec_detail", "") or "")
+        if code == 403 or "write_products" in detail:
+            raise PermissionShopifyManquante(
+                "Votre application Shopify n'a pas encore l'autorisation « write_products » "
+                "(écriture des produits). Activez « write_products » dans votre application "
+                "Shopify Dev Dashboard pour publier en 1 clic sans CSV."
+            )
+
+    def publier_produits(self, product_ids=None, statut: str = "draft") -> dict:
+        """
+        Publie directement vers Shopify sans passer par un fichier CSV :
+        - Si l'article n'existe pas sur Shopify : crée une fiche unique (en brouillon par défaut)
+          avec toutes ses tailles, SKU et prix, puis fixe son stock réel au dépôt actif.
+        - Si l'article existe déjà sur Shopify : NE CRÉE JAMAIS de doublon — ajoute uniquement les
+          nouvelles tailles manquantes sur la fiche existante, mémorise les identifiants internes
+          Shopify (`Shopify_Liens`) et aligne le stock des tailles existantes.
+        """
+        self.load_config()
+        if not self.est_configure():
+            raise ValueError("Configuration Shopify manquante (URL ou jeton).")
+        location_id = self.get_location_id()
+        if not location_id:
+            raise RuntimeError(
+                "Dépôt d'inventaire Shopify introuvable"
+                + (f" ({self.dernier_echec_detail})" if self.dernier_echec_detail else "")
+            )
+        statut_cible = "active" if str(statut or "").strip().lower() == "active" else "draft"
+        _, par_code, a_plat = self._scanner_variantes_en_ligne()
+        dom = self.domaine()
+
+        actifs = [v for v in a_plat if v.get("_prio", 0) < 2 and v.get("productId")]
+        par_prod_shopify = {}
+        par_item_actif = {}
+        par_vid_actif = {}
+        par_sku_actif = {}
+        for v in actifs:
+            spid = int(v["productId"])
+            par_prod_shopify.setdefault(spid, []).append(v)
+            par_item_actif[v["item"]] = v
+            if v.get("variantId"):
+                par_vid_actif[int(v["variantId"])] = v
+            if v.get("sku"):
+                par_sku_actif.setdefault(v["sku"], []).append(v)
+
+        filtre_ids = None if product_ids is None else {int(i) for i in product_ids}
+
+        conn = get_connection()
+        try:
+            c = _ouvrir_ecriture(conn)
+            _assurer_tables_sync(c)
+            shopify_alignement.assurer_table(c)
+            shopify_liens.assurer_table(c)
+            conn.commit()
+
+            c.execute("PRAGMA table_info(Produits)")
+            cols = {r[1].lower() for r in c.fetchall()}
+            col_marque = "p.marque" if "marque" in cols else "NULL"
+            col_solde = "p.en_solde" if "en_solde" in cols else "0"
+            col_prix_solde = "p.prix_solde_tvac" if "prix_solde_tvac" in cols else "NULL"
+            col_type = "p.type_vente" if "type_vente" in cols else "NULL"
+
+            c.execute("SELECT valeur FROM Parametres WHERE cle = 'nom_boutique'")
+            row_boutique = c.fetchone()
+            nom_boutique = str(row_boutique[0] or "").strip() if row_boutique else ""
+
+            liens = shopify_liens.lire_tous(c, dom)
+            memorisees = {}
+            c.execute("SELECT variant_id, id_produit FROM Shopify_Variantes")
+            for vid_m, pid_m in c.fetchall():
+                memorisees.setdefault(int(pid_m), set()).add(int(vid_m))
+
+            seuil = _seuil_tickets_effectif(c)
+            c.execute(f"""
+                SELECT p.id, p.nom, p.categorie, p.prix_vente_tvac, p.code_barre,
+                       {col_marque}, {col_solde}, {col_prix_solde}, {col_type}
+                FROM Produits p
+                ORDER BY p.id ASC
+            """)
+            tous_produits = c.fetchall()
+
+            c.execute("""
+                SELECT s.id_produit, s.id, s.taille, s.quantite_actuelle,
+                       COALESCE((SELECT SUM(vd.quantite)
+                                 FROM Ventes_Details vd
+                                 JOIN Tickets t ON t.id = vd.id_ticket
+                                 LEFT JOIN Shopify_Sync_Lignes j ON j.id_vente_detail = vd.id
+                                 WHERE vd.id_stock = s.id AND t.synced_shopify = 0 AND t.id > ?
+                                   AND j.id_vente_detail IS NULL), 0)
+                FROM Stocks s
+                ORDER BY s.id ASC
+            """, (seuil,))
+            stocks_par_pid = {}
+            for pid_s, sid_s, taille_s, qte_s, att_s in c.fetchall():
+                stocks_par_pid.setdefault(int(pid_s), []).append(
+                    (int(sid_s), str(taille_s or "Taille Unique").strip(), int(qte_s or 0), int(att_s or 0))
+                )
+        finally:
+            conn.close()
+
+        bilan = {
+            "produitsCrees": 0,
+            "produitsCompletes": 0,
+            "dejaComplets": 0,
+            "variantesCreees": 0,
+            "stocksAlignes": 0,
+            "echecs": [],
+        }
+        a_aligner = []
+        liens_nouveaux = []
+        variantes_memo = []
+
+        for pid, nom, cat, prix, code_barre, marque, en_solde, prix_solde, type_vente in tous_produits:
+            pid = int(pid)
+            if filtre_ids is not None and pid not in filtre_ids:
+                continue
+            nom_propre = str(nom or "").strip()
+            if not nom_propre or nom_propre.startswith("[Archive]"):
+                continue
+            if str(type_vente or "").strip().lower() == "service" or str(cat or "").strip().lower() in (
+                "service", "services", "prestation", "prestations"
+            ):
+                continue
+            lignes_stock = stocks_par_pid.get(pid, [])
+            if not lignes_stock:
+                continue
+
+            code_propre = str(code_barre or "").strip()
+            skus = skus_produit(code_propre, pid, [t for _, t, _, _ in lignes_stock])
+            lignes_enrichies = [
+                (sid, taille, qte, att, skus[idx])
+                for idx, (sid, taille, qte, att) in enumerate(lignes_stock)
+            ]
+
+            # 1) Recherche anti-doublon d'une fiche Shopify existante
+            spid_trouve = None
+            for sid, _, _, _, _ in lignes_enrichies:
+                lien = liens.get(sid)
+                if lien:
+                    v_lie = par_item_actif.get(lien["inventory_item_id"])
+                    if v_lie and v_lie.get("productId"):
+                        spid_trouve = int(v_lie["productId"])
+                        break
+            if spid_trouve is None:
+                for vid_m in memorisees.get(pid, set()):
+                    v_mem = par_vid_actif.get(vid_m)
+                    if v_mem and v_mem.get("productId"):
+                        spid_trouve = int(v_mem["productId"])
+                        break
+            if spid_trouve is None:
+                candidats_spid = []
+                for _, _, _, _, sku_c in lignes_enrichies:
+                    for v_s in par_sku_actif.get(sku_c, []):
+                        candidats_spid.append((v_s.get("_prio", 0), int(v_s["productId"])))
+                if not candidats_spid and len(lignes_enrichies) == 1 and code_propre:
+                    for v_b in actifs:
+                        if v_b.get("barcode") == code_propre:
+                            candidats_spid.append((v_b.get("_prio", 0), int(v_b["productId"])))
+                if candidats_spid:
+                    candidats_spid.sort(key=lambda pair: pair[0])
+                    spid_trouve = candidats_spid[0][1]
+            if spid_trouve is None:
+                titre_norm = self._normaliser_libelle(nom_propre)
+                prods_meme_titre = {}
+                for v_t in actifs:
+                    if v_t.get("_titre") == titre_norm:
+                        p_id_s = int(v_t["productId"])
+                        prods_meme_titre[p_id_s] = min(
+                            prods_meme_titre.get(p_id_s, 9), v_t.get("_prio", 0)
+                        )
+                if prods_meme_titre:
+                    meilleur_prio = min(prods_meme_titre.values())
+                    gagnants = [k for k, pr in prods_meme_titre.items() if pr == meilleur_prio]
+                    if len(gagnants) == 1:
+                        spid_trouve = gagnants[0]
+
+            # En mode automatique (product_ids=None), on ignore les produits sans stock > 0 manquant
+            if filtre_ids is None:
+                if spid_trouve is None:
+                    if not any(qte > 0 for _, _, qte, _, _ in lignes_enrichies):
+                        continue
+                else:
+                    existantes_tmp = par_prod_shopify.get(spid_trouve, [])
+                    skus_exist = {v.get("sku") for v in existantes_tmp if v.get("sku")}
+                    items_exist = {v.get("item") for v in existantes_tmp}
+                    manque_avec_stock = False
+                    for sid, taille, qte, _, sku_c in lignes_enrichies:
+                        if qte <= 0:
+                            continue
+                        iid_l = (liens.get(sid) or {}).get("inventory_item_id")
+                        t_norm = self._normaliser_libelle(taille)
+                        deja = (
+                            (iid_l in items_exist)
+                            or (sku_c in skus_exist)
+                            or any(
+                                v["_taille"] == t_norm
+                                or (self._est_taille_unique(v["taille"]) and self._est_taille_unique(taille))
+                                for v in existantes_tmp
+                            )
+                        )
+                        if not deja:
+                            manque_avec_stock = True
+                            break
+                    if not manque_avec_stock:
+                        continue
+
+            # Calcul du prix (gestion soldes identique à l'export CSV officiel)
+            prix_base = float(prix or 0)
+            prix_s = float(prix_solde or 0) if en_solde and prix_solde is not None else 0.0
+            if en_solde and 0 < prix_s < prix_base:
+                prix_str = self._formater_prix_shopify(prix_s)
+                compare_str = self._formater_prix_shopify(prix_base)
+            else:
+                prix_str = self._formater_prix_shopify(prix_base)
+                compare_str = None
+
+            # 2A) Création d'une nouvelle fiche produit sur Shopify
+            if spid_trouve is None:
+                est_unique = len(lignes_enrichies) == 1 and self._est_taille_unique(lignes_enrichies[0][1])
+                variants_payload = []
+                for idx, (sid, taille, qte, att, sku_c) in enumerate(lignes_enrichies):
+                    v_dict = {
+                        "price": prix_str,
+                        "sku": sku_c,
+                        "inventory_management": "shopify",
+                    }
+                    if compare_str:
+                        v_dict["compare_at_price"] = compare_str
+                    if not est_unique:
+                        v_dict["option1"] = str(taille or "Unique").strip()
+                    if idx == 0 and code_propre and code_propre not in par_code:
+                        v_dict["barcode"] = code_propre
+                    variants_payload.append(v_dict)
+
+                prod_payload = {
+                    "title": nom_propre,
+                    "product_type": str(cat or "").strip(),
+                    "vendor": str(marque or nom_boutique or "").strip(),
+                    "status": statut_cible,
+                    "variants": variants_payload,
+                }
+                if not est_unique:
+                    prod_payload["options"] = [{"name": "Taille"}]
+
+                self._dernier_code_http = None
+                res = self.make_request("products.json", method="POST", data={"product": prod_payload})
+                if not isinstance(res, dict) or not isinstance(res.get("product"), dict):
+                    self._verifier_refus_ecriture_produits()
+                    bilan["echecs"].append({
+                        "produitId": pid,
+                        "produit": nom_propre,
+                        "erreur": self.dernier_echec_detail or "Création refusée par Shopify",
+                    })
+                    continue
+
+                cree = res["product"]
+                spid_neuf = int(cree["id"])
+                crees_vars = cree.get("variants") or []
+                if code_propre:
+                    par_code.setdefault(code_propre, set()).add(spid_neuf)
+
+                for idx, (sid, taille, qte, att, sku_c) in enumerate(lignes_enrichies):
+                    v_cree = crees_vars[idx] if idx < len(crees_vars) else None
+                    if not v_cree or not v_cree.get("inventory_item_id"):
+                        continue
+                    iid_neuf = int(v_cree["inventory_item_id"])
+                    vid_neuf = int(v_cree["id"]) if v_cree.get("id") else None
+                    liens_nouveaux.append((sid, pid, iid_neuf, spid_neuf, vid_neuf, sku_c))
+                    if vid_neuf:
+                        variantes_memo.append((vid_neuf, pid))
+                    cible = max(0, qte + att)
+                    self.set_shopify_stock(iid_neuf, location_id, cible)
+
+                bilan["produitsCrees"] += 1
+                bilan["variantesCreees"] += len(crees_vars)
+                continue
+
+            # 2B) Fiche déjà existante sur Shopify : ajout uniquement des tailles manquantes
+            existantes = list(par_prod_shopify.get(spid_trouve, []))
+            ajoutees_ici = 0
+            for sid, taille, qte, att, sku_c in lignes_enrichies:
+                iid_lie = (liens.get(sid) or {}).get("inventory_item_id")
+                t_norm = self._normaliser_libelle(taille)
+                match_exist = None
+                for v_ex in existantes:
+                    if (
+                        (iid_lie and v_ex["item"] == iid_lie)
+                        or (sku_c and v_ex.get("sku") == sku_c)
+                        or v_ex["_taille"] == t_norm
+                        or (self._est_taille_unique(v_ex["taille"]) and self._est_taille_unique(taille))
+                    ):
+                        match_exist = v_ex
+                        break
+
+                if match_exist is not None:
+                    liens_nouveaux.append((
+                        sid, pid, match_exist["item"], spid_trouve,
+                        int(match_exist["variantId"]) if match_exist.get("variantId") else None,
+                        match_exist.get("sku") or sku_c,
+                    ))
+                    a_aligner.append((sid, pid, nom_propre, taille))
+                    continue
+
+                var_payload = {
+                    "option1": "Default Title" if self._est_taille_unique(taille) else str(taille).strip(),
+                    "price": prix_str,
+                    "sku": sku_c,
+                    "inventory_management": "shopify",
+                }
+                if compare_str:
+                    var_payload["compare_at_price"] = compare_str
+
+                self._dernier_code_http = None
+                res_v = self.make_request(
+                    f"products/{spid_trouve}/variants.json",
+                    method="POST",
+                    data={"variant": var_payload},
+                )
+                if not isinstance(res_v, dict) or not isinstance(res_v.get("variant"), dict):
+                    self._verifier_refus_ecriture_produits()
+                    bilan["echecs"].append({
+                        "produitId": pid,
+                        "produit": f"{nom_propre} ({taille})",
+                        "erreur": self.dernier_echec_detail or "Ajout de la taille refusé par Shopify",
+                    })
+                    continue
+
+                v_neuve = res_v["variant"]
+                iid_neuf = int(v_neuve["inventory_item_id"])
+                vid_neuf = int(v_neuve["id"]) if v_neuve.get("id") else None
+                liens_nouveaux.append((sid, pid, iid_neuf, spid_trouve, vid_neuf, sku_c))
+                if vid_neuf:
+                    variantes_memo.append((vid_neuf, pid))
+                cible = max(0, qte + att)
+                self.set_shopify_stock(iid_neuf, location_id, cible)
+                existantes.append({
+                    "productId": spid_trouve,
+                    "variantId": vid_neuf,
+                    "item": iid_neuf,
+                    "titre": nom_propre,
+                    "taille": taille,
+                    "sku": sku_c,
+                    "barcode": "",
+                    "_prio": 0,
+                    "_titre": self._normaliser_libelle(nom_propre),
+                    "_taille": t_norm,
+                })
+                ajoutees_ici += 1
+                bilan["variantesCreees"] += 1
+
+            if ajoutees_ici > 0:
+                bilan["produitsCompletes"] += 1
+            else:
+                bilan["dejaComplets"] += 1
+
+        if liens_nouveaux or variantes_memo or a_aligner:
+            conn = get_connection()
+            try:
+                c = _ouvrir_ecriture(conn)
+                _assurer_tables_sync(c)
+                shopify_alignement.assurer_table(c)
+                shopify_liens.assurer_table(c)
+                for sid_l, pid_l, iid_l, spid_l, vid_l, sku_l in liens_nouveaux:
+                    shopify_liens.enregistrer(
+                        c, sid_l, dom, iid_l,
+                        produit_id=pid_l, shopify_product_id=spid_l,
+                        variant_id=vid_l, sku_lie=sku_l)
+                for vid_m, pid_m in variantes_memo:
+                    c.execute(
+                        "INSERT OR REPLACE INTO Shopify_Variantes (variant_id, id_produit) VALUES (?, ?)",
+                        (vid_m, pid_m),
+                    )
+                for sid_a, pid_a, nom_a, taille_a in a_aligner:
+                    shopify_alignement.marquer(
+                        c, sid_a, origine=shopify_alignement.ORIGINE_COMPARAISON,
+                        produit_id=pid_a, produit=nom_a, taille=taille_a, forcer=True)
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+
+        if a_aligner:
+            res_align = self.aligner_lignes_modifiees(limite=10 ** 6)
+            bilan["stocksAlignes"] = int(res_align.get("ajustees") or 0)
+
+        return bilan
 
     # --- Rapatriement des commandes Shopify -------------------------------------------------
 
@@ -4297,11 +4776,19 @@ def lancer_rafraichissement() -> dict:
                                             "(ou l'identifiant client et le secret)."}
     with _verrou_rafraichissement:
         if _etat_rafraichissement["en_cours"]:
+            reveiller_sync()
             return {"demarre": False, "deja_en_cours": True}
         _etat_rafraichissement.update(en_cours=True, ok=None, message="", fin=None,
                                       debut=datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
     threading.Thread(target=_executer_rafraichissement, daemon=True, name="KodoShopifyRefresh").start()
     return {"demarre": True}
+
+
+def publier_produits_boutique(product_ids=None, statut: str = "draft") -> dict:
+    """Publie directement des articles ou tailles manquantes vers Shopify sous `_VERROU_PASSE`."""
+    moteur = ShopifySync()
+    with _VERROU_PASSE:
+        return moteur.publier_produits(product_ids=product_ids, statut=statut)
 
 
 def comparer_stock_boutique() -> dict:

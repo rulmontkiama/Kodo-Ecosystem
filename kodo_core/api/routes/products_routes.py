@@ -815,12 +815,34 @@ def handle_products_request(method: str, path: str, query: Dict[str, Any], data:
     elif method == "POST" and path == "/api/stock/mouvements":
         from kodo_core.services import mouvements_stock
         try:
-            return 200, mouvements_stock.enregistrer_mouvement(data if isinstance(data, dict) else {})
+            res = mouvements_stock.enregistrer_mouvement(data if isinstance(data, dict) else {})
         except mouvements_stock.MouvementError as exc:
             return exc.code, {"error": exc.message}
         except Exception as exc:  # noqa: BLE001 — jamais de trace SQL à l'écran
             logger.error(f"[STOCK] Mouvement non enregistré : {exc}")
             return 500, {"error": "Le mouvement n'a pas pu être enregistré."}
+        try:
+            from kodo_core.sync.shopify import reveiller_sync
+            reveiller_sync()
+        except Exception:
+            pass
+        return 200, res
+
+    elif method == "POST" and path == "/api/stock/mouvements/batch":
+        from kodo_core.services import mouvements_stock
+        try:
+            res = mouvements_stock.enregistrer_mouvements_lot(data if isinstance(data, dict) else {})
+        except mouvements_stock.MouvementError as exc:
+            return exc.code, {"error": exc.message}
+        except Exception as exc:  # noqa: BLE001
+            logger.error(f"[STOCK] Lot de mouvements non enregistré : {exc}")
+            return 500, {"error": "Le réassort n'a pas pu être enregistré."}
+        try:
+            from kodo_core.sync.shopify import reveiller_sync
+            reveiller_sync()
+        except Exception:
+            pass
+        return 200, res
 
     elif method == "GET" and path == "/api/stock/mouvements":
         from kodo_core.services import mouvements_stock
