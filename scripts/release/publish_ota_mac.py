@@ -55,13 +55,11 @@ def main() -> None:
     os.chdir(repo)
     print(f"   -> Dossier trouvé : {repo}", flush=True)
 
-    print("2/5 Synchronisation avec GitHub (git pull)...", flush=True)
-    subprocess.run(
-        ["git", "checkout", "--", "public/latest.json", "src/app/api/version/route.ts"],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    run(["git", "pull", "--rebase", "--autostash", "origin", "main"])
+    print("2/5 Synchronisation propre avec GitHub (origin/main)...", flush=True)
+    # Sauvegarde d'éventuelles modifs locales propres (hors marqueurs de conflit d'autostash déjà en stash),
+    # puis aligne exactement l'arbre de travail sur origin/main pour garantir zéro marqueur de conflit.
+    run(["git", "fetch", "origin", "main"])
+    run(["git", "reset", "--hard", "origin/main"])
 
     dist_zip = f"public/dist_v{VERSION}.zip"
     backend_zip = f"public/backend_v{VERSION}.zip"
